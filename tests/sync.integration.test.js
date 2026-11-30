@@ -264,3 +264,64 @@ test('an edit the server refuses (paid above bill) is reported on the row, not l
   assert.ok(r.errors.some((e) => /sales_paid_le_bill/.test(e.message)))
   assert.equal(driver.get('select _dirty from sales where id = ?', [sale.id])._dirty, 1)
 })
+
+test('areas: made on the phone reach the server, server changes and deletes come back, a new phone gets them', opts, async () => {
+  const { repo, driver } = await openTestDb()
+  const bag = await repo.addArea({ areaName: 'বাগবাড়ি' })
+  const nob = await repo.addArea({ areaName: 'নবীগঞ্জ বাজার' })
+  const remote = createPgRemote(pool, USER)
+  const r = await syncOnce(driver, remote)
+  assert.deepEqual(r.errors, [])
+  assert.equal(pendingCounts(driver).pending, 0)
+  const server = (await pool.query('select area_code, area_name, user_id, status, deleted_at from areas order by area_code')).rows
+  assert.deepEqual(server.map((a) => [a.area_code, a.area_name, a.user_id, a.status, a.deleted_at]),
+    [['A001', 'বাগবাড়ি', USER, true, null], ['A002', 'নবীগঞ্জ বাজার', USER, true, null]])
+
+  // changed on the server (e.g. the area list loaded by SQL) -> arrives on the phone
+  await pool.query("update areas set area_name = 'নবীগঞ্জ' where id = $1", [nob.id])
+  await repo.deleteArea(bag.id)
+  await syncOnce(driver, remote)
+  assert.deepEqual(repo.listAreas().map((a) => [a.area_code, a.area_name]), [['A002', 'নবীগঞ্জ']])
+  assert.ok((await pool.query('select deleted_at from areas where id = $1', [bag.id])).rows[0].deleted_at)
+
+  const fresh = await openTestDb()
+  await syncOnce(fresh.driver, createPgRemote(pool, USER))
+  assert.deepEqual(fresh.repo.listAreas().map((a) => [a.area_code, a.area_name]), [['A002', 'নবীগঞ্জ']])
+  assert.equal((await fresh.repo.addArea({ areaName: 'দেউলী' })).area_code, 'A003') // A001 is never reused
+})
+
+test('areas: the server refuses a code that is already taken, and the row is reported, not lost', opts, async () => {
+  const { repo, driver } = await openTestDb()
+  await pool.query("insert into areas (user_id, area_code, area_name) values ($1, 'A001', 'সার্ভার')", [USER])
+  // this phone has not pulled yet, so it also gives A001
+  const { id } = await repo.addArea({ areaName: 'ফোন' })
+  const r = await syncOnce(driver, createPgRemote(pool, USER))
+  assert.equal(r.errors.length >= 1, true)
+  assert.equal(failedRows(driver).some((f) => f.table === 'areas' && f.id === id), true)
+})
+
+test('shop_areas: links made on the phone reach the server; a move keeps the old link as history', opts, async () => {
+  const { repo, driver } = await openTestDb()
+  const shop = await repo.addShop({ name: 'Bismillah', area: 'বন্দর' })
+  const a = await repo.addArea({ areaName: 'বন্দর ঝাউতলা' })
+  const b = await repo.addArea({ areaName: 'বাগবাড়ি' })
+  await repo.setShopArea(shop, a.id)
+  await repo.setShopArea(shop, b.id) // moved before ever syncing
+  const remote = createPgRemote(pool, USER)
+  const r = await syncOnce(driver, remote)
+  assert.deepEqual(r.errors, [])
+  const rows = (await pool.query(
+    `select a.area_code, sa.deleted_at is not null as deleted from shop_areas sa join areas a on a.id = sa.area_id
+     where sa.shop_id = $1 order by sa.created_at`, [shop])).rows
+  assert.deepEqual(rows.map((x) => [x.area_code, x.deleted]), [['A001', true], ['A002', false]])
+
+  // a link made on the server (the seed SQL) arrives on a new phone
+  const c = await repo.addArea({ areaName: 'দেউলী' })
+  await syncOnce(driver, remote)
+  await pool.query('update shop_areas set deleted_at = now() where shop_id = $1 and deleted_at is null', [shop])
+  await pool.query('insert into shop_areas (user_id, shop_id, area_id) values ($1, $2, $3)', [USER, shop, c.id])
+  const fresh = await openTestDb()
+  const r2 = await syncOnce(fresh.driver, createPgRemote(pool, USER))
+  assert.deepEqual(r2.errors, [])
+  assert.equal(fresh.repo.getShopArea(shop).area_code, 'A003')
+})

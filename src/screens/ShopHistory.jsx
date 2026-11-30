@@ -1,5 +1,9 @@
 import { useState } from 'react'
 import { repo } from '../local'
+import SearchSelect from '../components/SearchSelect'
+import { areaOptions } from '../components/NewShopForm'
+import { ConfirmDialog, Summary } from '../components/ui'
+import { haptic } from '../lib/haptics'
 import { fmtQty } from '../lib/qty'
 import { daysSince, fmt, fmtDate, todayDhaka } from '../lib/format'
 
@@ -129,10 +133,76 @@ function PaymentCard({ e }) {
   )
 }
 
+// The shop's area, with "Change" to move it to another area. Its past sales keep the area
+// they were made in; only new sales get the new one.
+function ShopArea({ shop, onChanged }) {
+  const [editing, setEditing] = useState(false)
+  const [areas] = useState(() => repo.listAreas({ activeOnly: true }))
+  const [pick, setPick] = useState('')
+  const [confirming, setConfirming] = useState(false)
+  const [error, setError] = useState(null)
+  const target = areas.find((a) => a.id === pick)
+
+  const save = async () => {
+    setConfirming(false)
+    try {
+      await repo.setShopArea(shop.id, pick)
+      haptic.success()
+      setEditing(false)
+      setPick('')
+      onChanged()
+    } catch (e) {
+      haptic.error()
+      setError(e.message)
+    }
+  }
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2 text-sm">
+        <span className="min-w-0 truncate">
+          <span className="text-gray-500">Area: </span>
+          {shop.area_name
+            ? <b>{shop.area_name}</b>
+            : <span className="text-amber-700">not set</span>}
+        </span>
+        {!shop.deleted && !editing && (
+          <button type="button" onClick={() => { setEditing(true); setError(null) }}
+            className="shrink-0 font-medium text-blue-600">{shop.area_name ? 'Change' : 'Set area'}</button>
+        )}
+      </div>
+      {editing && (
+        <div className="space-y-2 rounded-lg border bg-gray-50 p-2">
+          <SearchSelect options={areaOptions(areas.filter((a) => a.id !== shop.area_id))} value={pick}
+            onChange={setPick} placeholder="Search the new area" />
+          {error && <p className="text-sm text-red-600">{error}</p>}
+          <div className="flex gap-2">
+            <button type="button" disabled={!pick} onClick={() => setConfirming(true)}
+              className="flex-1 rounded-lg bg-blue-600 py-2 font-medium text-white disabled:opacity-50">Move shop</button>
+            <button type="button" onClick={() => { setEditing(false); setPick('') }}
+              className="flex-1 rounded-lg border bg-white py-2 text-gray-600">Cancel</button>
+          </div>
+        </div>
+      )}
+      {confirming && target && (
+        <ConfirmDialog title="Move this shop?" yesLabel="Yes, move shop" noLabel="No, go back"
+          onNo={() => setConfirming(false)} onYes={save}>
+          <Summary rows={[
+            ['Shop', shop.name],
+            ['From', shop.area_name ?? '—'],
+            ['To', target.area_name],
+          ]} />
+          <p>Its old sales stay in the area they were made in. New sales go to the new area.</p>
+        </ConfirmDialog>
+      )}
+    </div>
+  )
+}
+
 // Every sale to a shop and every due collected from it, newest first, with what the shop owed after each.
 export default function ShopHistory({ shopId, nav, onEditSale = () => {} }) {
   // read straight away (it is a quick local query), so the page never flashes "not found"
-  const [data] = useState(() => repo.shopHistory(shopId))
+  const [data, setData] = useState(() => repo.shopHistory(shopId))
   const [period, setPeriod] = useState('3m')
   const [openId, setOpenId] = useState(null)
 
@@ -172,10 +242,8 @@ export default function ShopHistory({ shopId, nav, onEditSale = () => {} }) {
           <div className="min-w-0">
             <div className="text-lg font-semibold">{shop.name}</div>
             <div className="text-sm text-gray-600">
-              {shop.area}
-              {shop.area && shop.phone && ' · '}
               {shop.phone && <a href={`tel:${shop.phone}`} className="text-blue-600">{shop.phone}</a>}
-              {shop.deleted && <span className="text-red-600"> · removed shop</span>}
+              {shop.deleted && <span className="text-red-600">{shop.phone && ' · '}removed shop</span>}
             </div>
           </div>
           <div className="shrink-0 text-right">
@@ -185,6 +253,7 @@ export default function ShopHistory({ shopId, nav, onEditSale = () => {} }) {
             </div>
           </div>
         </div>
+        <ShopArea shop={shop} onChanged={() => setData(repo.shopHistory(shopId))} />
         {owes && !shop.deleted && (
           <button type="button" onClick={() => nav.go('dues', { openShopId: shop.id })}
             className="w-full rounded-lg bg-blue-600 py-2 font-medium text-white">

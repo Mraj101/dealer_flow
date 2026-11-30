@@ -115,7 +115,7 @@ export default function MonthlyReport({ nav }) {
                   <span>
                     {s.name}
                     <span className="block text-xs text-gray-500">
-                      {[s.area, `${s.sales} sale${s.sales === 1 ? '' : 's'}`].filter(Boolean).join(' · ')}
+                      {[s.area_name, `${s.sales} sale${s.sales === 1 ? '' : 's'}`].filter(Boolean).join(' · ')}
                     </span>
                   </span>
                   <span className="text-right tabular-nums">

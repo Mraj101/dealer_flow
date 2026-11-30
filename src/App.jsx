@@ -12,6 +12,7 @@ import DaySummary from './screens/DaySummary'
 import Dues from './screens/Dues'
 import More from './screens/More'
 import AddShop from './screens/AddShop'
+import Areas from './screens/Areas'
 import Products from './screens/Products'
 import StockList from './screens/stock/StockList'
 import ReceiveGoods from './screens/stock/ReceiveGoods'
@@ -34,6 +35,7 @@ const PAGES = {
   receive: { title: 'Receive goods', Screen: ReceiveGoods, bar: 'more' },
   company: { title: 'Company payments', Screen: CompanyPayments, bar: 'more' },
   shops: { title: 'Shops', Screen: AddShop, bar: 'more' },
+  areas: { title: 'Areas', Screen: Areas, bar: 'more' },
   products: { title: 'Products', Screen: Products, bar: 'more' },
   report: { title: 'Monthly report', Screen: MonthlyReport, bar: 'more' },
   settings: { title: 'Settings', Screen: Settings, bar: 'more' },

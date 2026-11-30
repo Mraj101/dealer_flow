@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { repo } from '../local'
 import { ConfirmDialog, Icon, Summary } from '../components/ui'
+import SearchSelect from '../components/SearchSelect'
 import { daysSince, fmt, fmtDate, todayDhaka } from '../lib/format'
 import { haptic } from '../lib/haptics'
 
@@ -25,7 +26,13 @@ const SORTS = [
   { id: 'big', label: 'Biggest', by: (a, b) => b.balance - a.balance },
   { id: 'old', label: 'Oldest', by: (a, b) => (a.oldest_due_date < b.oldest_due_date ? -1 : a.oldest_due_date > b.oldest_due_date ? 1 : 0) },
   { id: 'name', label: 'A–Z', by: (a, b) => a.name.localeCompare(b.name) },
+  { id: 'area', label: 'By area', by: (a, b) => areaLabel(a).localeCompare(areaLabel(b), 'bn') || b.balance - a.balance },
 ]
+
+// shops not linked to a master area are grouped (and filtered) under this
+const NO_AREA = '__none__'
+const areaLabel = (s) => s.area_name ?? 'No area'
+const areaKey = (s) => s.area_id ?? NO_AREA
 
 const chip = (on) => `whitespace-nowrap rounded-full border px-3 py-1.5 text-sm ${
   on ? 'border-blue-600 bg-blue-50 font-medium text-blue-700' : 'bg-white text-gray-600'}`
@@ -43,6 +50,7 @@ export default function Dues({ openShopId = null, nav }) {
   const [query, setQuery] = useState('') // filters the shops by name, area or phone
   const [sort, setSort] = useState('big')
   const [age, setAge] = useState(null) // null = all ages, else an AGES id
+  const [areaPick, setAreaPick] = useState('') // '' = all areas, else an area id (or NO_AREA)
 
   const load = () => {
     setRows(repo.duesList())
@@ -110,11 +118,30 @@ export default function Dues({ openShopId = null, nav }) {
 
   // ---------- what the list shows ----------
   const q = query.trim().toLowerCase()
-  const matches = (s) => !q || [s.name, s.area, s.phone].filter(Boolean).join(' ').toLowerCase().includes(q)
+  const matches = (s) => !q ||
+    [s.name, s.area_name, s.phone].filter(Boolean).join(' ').toLowerCase().includes(q)
   const ofAge = (s) => !age || s.unpaid_sales.some((u) => AGES.find((a) => a.id === age).test(daysSince(u.sale_date)))
-  const shownRows = rows.filter((s) => matches(s) && ofAge(s)).sort(SORTS.find((x) => x.id === sort).by)
-  const shownCredits = credits.filter(matches)
-  const filtered = Boolean(q || age)
+  const ofArea = (s) => !areaPick || areaKey(s) === areaPick
+  const shownRows = rows.filter((s) => matches(s) && ofAge(s) && ofArea(s)).sort(SORTS.find((x) => x.id === sort).by)
+  const shownCredits = credits.filter((s) => matches(s) && ofArea(s))
+  const filtered = Boolean(q || age || areaPick)
+
+  // the areas that have shops owing, with how much each area owes in total
+  const areaTotals = Object.values(rows.reduce((acc, s) => {
+    const t = (acc[areaKey(s)] ??= { value: areaKey(s), label: areaLabel(s), amount: 0, shops: 0 })
+    t.amount += s.balance
+    t.shops++
+    return acc
+  }, {})).sort((a, b) => a.label.localeCompare(b.label, 'bn'))
+  const areaPickOptions = [
+    { value: '', label: 'All areas' },
+    ...areaTotals.map((t) => ({ value: t.value, label: t.label, hint: `${t.shops} shop${t.shops === 1 ? '' : 's'} · owe ${fmt(t.amount)}` })),
+  ]
+  // heading totals follow what is shown (search / age filters included)
+  const groupTotal = (key) => {
+    const inGroup = shownRows.filter((s) => areaKey(s) === key)
+    return { shops: inGroup.length, amount: inGroup.reduce((t, s) => t + s.balance, 0) }
+  }
 
   return (
     <div className="space-y-4">
@@ -169,6 +196,9 @@ export default function Dues({ openShopId = null, nav }) {
       {/* ---------- search, sort ---------- */}
       {(rows.length > 0 || credits.length > 0) && (
         <div className="space-y-2">
+          {rows.length > 0 && (
+            <SearchSelect options={areaPickOptions} value={areaPick} onChange={setAreaPick} placeholder="Area: all areas" />
+          )}
           <div className="relative">
             <input type="text" enterKeyHint="search" value={query} onChange={(e) => setQuery(e.target.value)}
               placeholder="Search shop, area or phone" aria-label="Search shops"
@@ -202,6 +232,9 @@ export default function Dues({ openShopId = null, nav }) {
       {age && (
         <button type="button" onClick={() => setAge(null)} className="-mt-2 px-1 text-sm text-blue-600">Show all ages</button>
       )}
+      {areaPick && (
+        <button type="button" onClick={() => setAreaPick('')} className="-mt-2 px-1 text-sm text-blue-600">Show all areas</button>
+      )}
 
       {/* ---------- the shops ---------- */}
       {rows.length === 0 ? (
@@ -215,19 +248,28 @@ export default function Dues({ openShopId = null, nav }) {
         </p>
       ) : (
         <ul className="space-y-3">
-          {shownRows.map((s) => {
+          {shownRows.map((s, i) => {
             const a = s.oldest_due_date ? ageOf(s.oldest_due_date) : AGES[0]
             const isOpen = openId === s.id
             const n = Number(amount) || 0
             const after = s.balance - n
+            // "By area": a heading before the first shop of each area
+            const heading = sort === 'area' && (i === 0 || areaKey(shownRows[i - 1]) !== areaKey(s))
+            const g = heading && groupTotal(areaKey(s))
             return (
-              <li key={s.id} id={`due-${s.id}`}
-                className={`rounded-xl border border-l-4 bg-white ${a.stripe} ${isOpen ? 'ring-2 ring-blue-200' : ''}`}>
+              <li key={s.id} id={`due-${s.id}`} className="space-y-3">
+                {heading && (
+                  <div className="flex items-baseline justify-between gap-2 px-1 pt-2">
+                    <span className="font-semibold">{areaLabel(s)}</span>
+                    <span className="text-sm text-gray-600">{g.shops} shop{g.shops === 1 ? '' : 's'} · <b className="text-red-600">{fmt(g.amount)}</b></span>
+                  </div>
+                )}
+                <div className={`rounded-xl border border-l-4 bg-white ${a.stripe} ${isOpen ? 'ring-2 ring-blue-200' : ''}`}>
                 <div className="p-3">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
                       <div className="truncate text-base font-semibold">{s.name}</div>
-                      {s.area && <div className="truncate text-sm text-gray-600">{s.area}</div>}
+                      {s.area_name && <div className="truncate text-sm text-gray-600">{s.area_name}</div>}
                     </div>
                     <div className="shrink-0 text-right">
                       <div className="text-lg font-bold tabular-nums text-red-600">{fmt(s.balance)}</div>
@@ -318,6 +360,7 @@ export default function Dues({ openShopId = null, nav }) {
                     </button>
                   </div>
                 )}
+                </div>
               </li>
             )
           })}
@@ -354,8 +397,8 @@ export default function Dues({ openShopId = null, nav }) {
                   className="flex w-full items-center justify-between gap-2 rounded-xl border border-l-4 border-l-green-500 bg-white p-3 text-left active:bg-gray-50">
                   <span className="min-w-0">
                     <span className="block truncate font-medium">{c.name}</span>
-                    {(c.area || c.phone) && (
-                      <span className="block truncate text-sm text-gray-600">{[c.area, c.phone].filter(Boolean).join(' · ')}</span>
+                    {(c.area_name || c.phone) && (
+                      <span className="block truncate text-sm text-gray-600">{[c.area_name, c.phone].filter(Boolean).join(' · ')}</span>
                     )}
                   </span>
                   <span className="shrink-0 font-semibold text-green-700">Credit {fmt(c.credit)}</span>

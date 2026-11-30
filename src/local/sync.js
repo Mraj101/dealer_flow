@@ -2,7 +2,7 @@ import { TABLES, TABLE_ORDER } from './schema.js'
 import { toUnits, toDecimalString } from './units.js'
 
 // What counts as one "waiting" item in the app: top-level records (a sale and its lines count once).
-const TOP_LEVEL = ['sales', 'payments', 'receipts', 'company_payments', 'shops', 'products']
+const TOP_LEVEL = ['sales', 'payments', 'receipts', 'company_payments', 'shops', 'products', 'areas', 'shop_areas']
 const PAGE = 500
 
 // ---------- phone row <-> server row ----------

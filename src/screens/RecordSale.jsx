@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { repo } from '../local'
 import SearchSelect from '../components/SearchSelect'
+import NewShopForm, { areaOptions } from '../components/NewShopForm'
 import { fmtQty } from '../lib/qty'
 import { fmtDate } from '../lib/format'
 import { ConfirmDialog, Summary } from '../components/ui'
@@ -11,6 +12,9 @@ const todayDhaka = () =>
 const toCents = (v) => Math.round((Number(v) || 0) * 100)
 const fmt = (c) =>
   (c / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
+// the area-picker entry for shops that are not linked to any master area yet
+const NO_AREA = '__none__'
 
 let nextKey = 1
 const newLine = () => ({ key: nextKey++, productId: '', cartons: '', pieces: '', price: '' })
@@ -53,6 +57,8 @@ export default function RecordSale({ editSaleId = null, onDoneEditing = () => {}
   const [editing, setEditing] = useState(null) // the sale being edited, or null for a new sale
   const [shops, setShops] = useState([])
   const [products, setProducts] = useState([])
+  const [areas, setAreas] = useState([])
+  const [areaId, setAreaId] = useState('') // picked first; the shop list shows only this area's shops
   const [shopId, setShopId] = useState('')
   const [date, setDate] = useState(todayDhaka())
   const [lines, setLines] = useState([newLine()])
@@ -60,33 +66,36 @@ export default function RecordSale({ editSaleId = null, onDoneEditing = () => {}
   const [paidInput, setPaidInput] = useState(null) // null = follow bill
   const [saving, setSaving] = useState(false)
   const [msg, setMsg] = useState(null)
-  const [newShop, setNewShop] = useState(null) // { name, area, phone, error } while adding a shop from here
-  const [confirming, setConfirming] = useState(null) // 'sale' | 'shop' while an "are you sure?" is open
+  const [newShop, setNewShop] = useState(null) // { name } while adding a shop from here
+  const [confirming, setConfirming] = useState(null) // 'sale' | { newArea: name } while an "are you sure?" is open
 
-  const askNewShop = () => {
-    if (!newShop.name.trim()) {
-      haptic.error()
-      return setNewShop((n) => ({ ...n, error: 'Enter a shop name' }))
-    }
-    setConfirming('shop')
-  }
-
-  const saveNewShop = async () => {
+  const addArea = async () => {
+    const areaName = confirming.newArea
     setConfirming(null)
     try {
-      const id = await repo.addShop(newShop)
-      setShops(repo.listShops())
-      setShopId(id)
-      setNewShop(null)
+      const { id } = await repo.addArea({ areaName })
+      setAreas(repo.listAreas())
+      setAreaId(id)
+      setShopId('')
+      setMsg(null)
       haptic.success()
     } catch (e) {
       haptic.error()
-      setNewShop((n) => ({ ...n, error: e.message }))
+      setMsg({ type: 'err', text: e.message })
     }
+  }
+
+  const shopSaved = (id, newAreaId) => {
+    setShops(repo.listShops())
+    setAreas(repo.listAreas())
+    setAreaId(newAreaId)
+    setShopId(id)
+    setNewShop(null)
   }
 
   const resetForm = () => {
     setNewShop(null)
+    setAreaId('')
     setShopId('')
     setDate(todayDhaka())
     setLines([newLine()])
@@ -95,7 +104,9 @@ export default function RecordSale({ editSaleId = null, onDoneEditing = () => {}
   }
 
   useEffect(() => {
-    setShops(repo.listShops())
+    const allShops = repo.listShops()
+    setShops(allShops)
+    setAreas(repo.listAreas())
     const active = repo.listProducts({ activeOnly: true })
     if (!editSaleId) {
       setProducts(active)
@@ -114,6 +125,7 @@ export default function RecordSale({ editSaleId = null, onDoneEditing = () => {}
     setProducts([...active, ...sale.items.map((i) => i.product).filter((p) => !known.has(p.id) && known.add(p.id))])
     setEditing(sale)
     setMsg(null)
+    setAreaId(allShops.find((x) => x.id === sale.shop_id)?.area_id ?? NO_AREA)
     setShopId(sale.shop_id)
     setDate(sale.sale_date)
     setLines(sale.items.length ? sale.items.map(lineFromItem) : [newLine()])
@@ -125,10 +137,19 @@ export default function RecordSale({ editSaleId = null, onDoneEditing = () => {}
     () => Object.fromEntries(products.map((p) => [String(p.id), p])), [products]
   )
 
+  const areaPickOptions = useMemo(() => {
+    const opts = areaOptions(areas)
+    const unlinked = shops.filter((s) => !s.area_id).length
+    return unlinked ? [...opts, { value: NO_AREA, label: '(Shops without an area)', hint: `${unlinked} shops` }] : opts
+  }, [areas, shops])
   const shopOptions = useMemo(
-    () => shops.map((s) => ({ value: s.id, label: s.area ? `${s.name} (${s.area})` : s.name })),
-    [shops]
+    () => shops
+      .filter((s) => (areaId === NO_AREA ? !s.area_id : areaId && s.area_id === areaId))
+      .map((s) => ({ value: s.id, label: s.name, hint: s.phone || undefined })),
+    [shops, areaId]
   )
+  const pickedArea = areaId === NO_AREA ? null : areas.find((a) => a.id === areaId)
+  const pickedShop = shops.find((s) => s.id === shopId)
   const productOptions = useMemo(
     () => products.map((p) => ({
       value: p.id,
@@ -235,31 +256,34 @@ export default function RecordSale({ editSaleId = null, onDoneEditing = () => {}
 
       <Section n={1} title="Shop & date">
         <SearchSelect
-          options={shopOptions}
-          value={shopId}
-          onChange={(v) => { setShopId(v); setNewShop(null) }}
-          placeholder="Search shop"
-          onCreate={(name) => setNewShop({ name, area: '', phone: '', error: null })}
-          createLabel="Add new shop"
+          options={areaPickOptions}
+          value={areaId}
+          onChange={(v) => {
+            setAreaId(v)
+            setNewShop(null)
+            // the picked shop stays only if it is in the new area
+            const s = shops.find((x) => x.id === shopId)
+            if (s && (v === NO_AREA ? s.area_id : s.area_id !== v)) setShopId('')
+          }}
+          placeholder="1. Search area"
+          onCreate={(text) => setConfirming({ newArea: text })}
+          createLabel="Add new area"
         />
+        <div className={areaId ? '' : 'pointer-events-none opacity-50'}>
+          <SearchSelect
+            options={shopOptions}
+            value={shopId}
+            onChange={(v) => { setShopId(v); setNewShop(null) }}
+            placeholder={areaId ? `2. Search shop in ${pickedArea?.area_name ?? 'this list'}` : '2. Pick the area first'}
+            onCreate={areaId ? (name) => setNewShop({ name }) : undefined}
+            createLabel="Add new shop"
+          />
+        </div>
         {newShop && (
-          <div className="space-y-2 rounded-lg border border-blue-200 bg-blue-50/50 p-3">
-            <div className="text-sm font-medium text-blue-800">New shop</div>
-            <input aria-label="New shop name" placeholder="Shop name" value={newShop.name}
-              onChange={(e) => setNewShop({ ...newShop, name: e.target.value, error: null })} className={input} />
-            <div className="grid grid-cols-2 gap-2">
-              <input placeholder="Area (optional)" value={newShop.area}
-                onChange={(e) => setNewShop({ ...newShop, area: e.target.value, error: null })} className={input} />
-              <input type="tel" placeholder="Phone (optional)" value={newShop.phone}
-                onChange={(e) => setNewShop({ ...newShop, phone: e.target.value, error: null })} className={input} />
-            </div>
-            {newShop.error && <p className="text-sm text-red-600">{newShop.error}</p>}
-            <div className="flex gap-2">
-              <button type="button" onClick={askNewShop}
-                className="flex-1 rounded-lg bg-blue-600 py-2 font-medium text-white">Save shop</button>
-              <button type="button" onClick={() => setNewShop(null)}
-                className="flex-1 rounded-lg border bg-white py-2 text-gray-600">Cancel</button>
-            </div>
+          <div className="rounded-lg border border-blue-200 bg-blue-50/50 p-3">
+            <div className="mb-2 text-sm font-medium text-blue-800">New shop</div>
+            <NewShopForm initialName={newShop.name} initialAreaId={pickedArea?.id ?? ''}
+              onSaved={shopSaved} onCancel={() => setNewShop(null)} />
           </div>
         )}
         <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={input} />
@@ -371,15 +395,11 @@ export default function RecordSale({ editSaleId = null, onDoneEditing = () => {}
 
       {msg && <p className={msg.type === 'ok' ? 'text-green-700' : 'text-red-600'}>{msg.text}</p>}
 
-      {confirming === 'shop' && newShop && (
-        <ConfirmDialog title="Add this shop?" yesLabel="Yes, add shop" noLabel="No, go back"
-          onNo={() => setConfirming(null)} onYes={saveNewShop}>
-          <Summary rows={[
-            ['Shop name', newShop.name.trim()],
-            ['Area', newShop.area.trim() || '—'],
-            ['Phone', newShop.phone.trim() || '—'],
-          ]} />
-          <p>Are you sure these details are correct?</p>
+      {confirming?.newArea && (
+        <ConfirmDialog title="Add a new area?" yesLabel="Yes, add area" noLabel="No, go back"
+          onNo={() => setConfirming(null)} onYes={addArea}>
+          <Summary rows={[['Area name', confirming.newArea.trim()]]} />
+          <p>Check the spelling: is this area really not in the list already?</p>
         </ConfirmDialog>
       )}
 
@@ -388,7 +408,8 @@ export default function RecordSale({ editSaleId = null, onDoneEditing = () => {}
           yesLabel={editing ? 'Yes, save changes' : 'Yes, save sale'} noLabel="No, go back"
           onNo={() => setConfirming(null)} onYes={save}>
           <Summary rows={[
-            ['Shop', shopOptions.find((o) => String(o.value) === String(shopId))?.label],
+            ['Area', pickedShop?.area_name ?? '—'],
+            ['Shop', pickedShop?.name],
             ['Date', fmtDate(date)],
           ]} />
           <div className="divide-y rounded-lg border">

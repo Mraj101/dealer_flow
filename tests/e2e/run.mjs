@@ -82,14 +82,25 @@ try {
     await a.getByText('Product added').waitFor()
   }
   await tab(a, 'Shops')
+  // area first: not in the master list yet, so add it (A001), then the shop
+  await a.getByPlaceholder('Search area').click()
+  await a.getByPlaceholder('Search area').fill('nobigonj')
+  await a.getByText('+ Add new area “nobigonj”').click()
+  await confirmYes(a)
   await a.getByPlaceholder('Shop name').fill('Alauddin')
-  await a.getByPlaceholder('Area (optional)').fill('nobigonj')
   await a.getByRole('button', { name: 'Save shop' }).click()
   await confirmYes(a)
   await a.getByText('Shop added').waitFor()
   await waitSync(a, /All synced/)
   assert.equal(server.tables.products.size, 2)
   assert.equal(server.tables.shops.size, 1)
+  assert.deepEqual([...server.tables.areas.values()].map((x) => [x.area_code, x.area_name]), [['A001', 'nobigonj']])
+  {
+    const [link] = [...server.tables.shop_areas.values()]
+    const [shop] = [...server.tables.shops.values()]
+    assert.equal(link.shop_id, shop.id)
+    assert.equal(shop.area, 'nobigonj') // old area text filled with the area name
+  }
   const malai = [...server.tables.products.values()].find((p) => p.name === 'malai fun')
   assert.equal(malai.unit_buy_price, '7.5416')
   assert.equal(malai.user_id, FAKE_USER)
@@ -99,8 +110,10 @@ try {
   server.state.offline = true
   await tab(a, 'Sale')
   await a.evaluate(() => { window.__buzz = [] })
-  await a.getByPlaceholder('Search shop').click()
-  await a.getByText('Alauddin (nobigonj)').click()
+  await a.getByPlaceholder('1. Search area').click()
+  await a.locator('li', { hasText: 'nobigonj' }).first().click()
+  await a.locator('input[placeholder^="2. Search shop"]').click()
+  await a.locator('li', { hasText: 'Alauddin' }).first().click()
   await a.getByPlaceholder('Search product').click()
   await a.locator('li', { hasText: 'cola' }).first().click()
   await a.getByPlaceholder('Cartons').fill('1')
@@ -198,6 +211,7 @@ try {
   const sale = [...server.tables.sales.values()][0]
   assert.equal(sale.bill_amount, '600')
   assert.equal(sale.paid_amount, '400')
+  assert.equal(sale.shop_area_id, [...server.tables.shop_areas.values()][0].id) // the sale remembers its area
   assert.equal([...server.tables.sale_items.values()][0].unit_buy_price, '18')
   ok('reconnect: the sale synced by itself (bill 600, paid 400, buy price copied)')
 
@@ -307,31 +321,43 @@ try {
 
   // ---------- add a shop straight from the Sale screen's search ----------
   await tab(a, 'Sale')
-  await a.getByPlaceholder('Search shop').click()
-  await a.getByPlaceholder('Search shop').fill('Karim Store')
+  // pick (add) the area first, then add the shop from the shop search
+  await a.getByPlaceholder('1. Search area').click()
+  await a.getByPlaceholder('1. Search area').fill('Bandar')
+  await a.getByText('+ Add new area “Bandar”').click()
+  await confirmYes(a)
+  const shopSearch = a.locator('input[placeholder^="2. Search shop"]')
+  await shopSearch.click()
+  await shopSearch.fill('Karim Store')
   await a.getByText('+ Add new shop “Karim Store”').click()
-  assert.equal(await a.getByLabel('New shop name').inputValue(), 'Karim Store')
-  await a.getByPlaceholder('Area (optional)').fill('Bandar')
+  assert.equal(await a.getByLabel('Shop name').inputValue(), 'Karim Store') // name pre-filled
   await a.getByRole('button', { name: 'Save shop' }).click()
   await confirmYes(a)
   await a.waitForFunction(() => // saving is async: wait until the new shop is selected for this sale
-    document.querySelector('input[placeholder="Search shop"]').value === 'Karim Store (Bandar)')
+    document.querySelector('input[placeholder^="2. Search shop"]').value === 'Karim Store')
   await waitSync(a, /All synced/)
-  assert.ok([...server.tables.shops.values()].some((sh) => sh.name === 'Karim Store' && sh.area === 'Bandar'))
-  // typing an existing name offers no "add"; a duplicate name + area is refused
-  await a.getByPlaceholder('Search shop').click()
-  await a.getByPlaceholder('Search shop').fill('alauddin')
-  assert.equal(await a.getByText(/\+ Add new shop/).count(), 1) // 'alauddin' alone is not an exact shop label
-  await a.getByPlaceholder('Search shop').fill('Karim Store (Bandar)')
+  {
+    const karim = [...server.tables.shops.values()].find((sh) => sh.name === 'Karim Store')
+    assert.equal(karim.area, 'Bandar')
+    const bandar = [...server.tables.areas.values()].find((x) => x.area_name === 'Bandar')
+    assert.equal(bandar.area_code, 'A002')
+    assert.ok([...server.tables.shop_areas.values()].some((l) => l.shop_id === karim.id && l.area_id === bandar.id))
+  }
+  // the shop list only offers this area's shops; an exact existing name offers no "add"
+  await shopSearch.click()
+  await shopSearch.fill('alauddin')
+  assert.equal(await a.locator('li', { hasText: /^Alauddin/ }).count(), 0) // Alauddin is in another area
+  await shopSearch.fill('Karim Store')
   assert.equal(await a.getByText(/\+ Add new shop/).count(), 0)
-  await a.getByPlaceholder('Search shop').fill('karim store')
+  // typing the name again in the new-shop form shows it is already in this area and refuses it
+  await shopSearch.fill('karim')
   await a.getByText(/\+ Add new shop/).click()
-  await a.getByPlaceholder('Area (optional)').fill('bandar')
+  await a.getByLabel('Shop name').fill('karim store')
+  await a.getByText('Karim Store · already added').waitFor()
   await a.getByRole('button', { name: 'Save shop' }).click()
-  await confirmYes(a)
-  await a.getByText('This shop already exists in this area').waitFor()
+  await a.getByText('This shop is already in this area').waitFor()
   await a.getByRole('button', { name: 'Cancel' }).click()
-  ok('add a shop from the Sale search: name pre-filled, selected for the sale, synced; duplicates refused')
+  ok('Sale screen: area first, then only that area\'s shops; add area + shop from there; duplicates refused')
 
   // ---------- edit a sale, then delete it, with NO internet ----------
   server.state.offline = true
@@ -399,6 +425,47 @@ try {
   await c.getByRole('button', { name: 'Back' }).click()                    // and the back arrow returns
   await c.getByRole('heading', { name: 'Today' }).waitFor()
   ok('Home: cash today, dues, shortcuts open pages with a header and a working back arrow')
+
+  // ---------- areas: master list, shop list by area, move a shop ----------
+  // set E2E_SHOTS=<folder> to save screenshots of these screens
+  const shot = async (page, name) => process.env.E2E_SHOTS &&
+    page.screenshot({ path: path.join(process.env.E2E_SHOTS, `${name}.png`), fullPage: true })
+  await tab(a, 'Areas')
+  await a.getByText('2 areas · 2 shops').waitFor()
+  await a.locator('li', { hasText: 'nobigonj' }).getByRole('button').first().click() // open: its shops + actions
+  await a.getByRole('button', { name: 'Rename' }).waitFor()
+  assert.equal(await a.getByRole('button', { name: 'Delete' }).isDisabled(), true) // has a shop: can't delete
+  await shot(a, 'areas')
+  await tab(a, 'Shops')
+  await a.getByRole('heading', { name: /nobigonj/ }).waitFor()
+  await a.getByRole('heading', { name: /Bandar/ }).waitFor()
+  assert.doesNotMatch(await a.locator('main').innerText(), /A00\d/) // area codes are never shown
+  await shot(a, 'shops')
+  await a.locator('li', { hasText: 'Karim Store' }).getByRole('button').click()
+  assert.match(await a.locator('main').innerText(), /Area: Bandar\b/)
+  await a.getByRole('button', { name: 'Change' }).click()
+  await a.getByPlaceholder('Search the new area').click()
+  await a.locator('li', { hasText: 'nobigonj' }).first().click()
+  await shot(a, 'shop-change-area')
+  await a.getByRole('button', { name: 'Move shop' }).click()
+  await confirmYes(a)
+  await a.getByText(/Area: nobigonj/).waitFor()
+  await waitSync(a, /All synced/)
+  {
+    const karim = [...server.tables.shops.values()].find((sh) => sh.name === 'Karim Store')
+    const links = [...server.tables.shop_areas.values()].filter((l) => l.shop_id === karim.id)
+    assert.equal(links.length, 2)                              // old link kept as history ...
+    assert.equal(links.filter((l) => !l.deleted_at).length, 1) // ... only one active
+  }
+  await tab(a, 'Areas')
+  await a.locator('li', { hasText: 'nobigonj' }).getByText('2 shops').waitFor()
+  await a.locator('li', { hasText: 'Bandar' }).getByText('0 shops').waitFor()
+  await tab(a, 'Sale')
+  await a.getByPlaceholder('1. Search area').click()
+  await a.locator('li', { hasText: 'nobigonj' }).first().click()
+  await a.locator('input[placeholder^="2. Search shop"]').click()
+  await shot(a, 'sale-area-first')
+  ok('Areas: list with shop counts (no codes shown); Shops grouped by area; a shop moves area (old link kept)')
 
   await tab(c, 'Monthly report')
   const month = sale.sale_date.slice(0, 7)

@@ -376,7 +376,8 @@ test('monthReport adds up a month the same way the Day screen does', async () =>
 test('dayDues lists only the sales of that day that created a due, with what happened to each', async () => {
   const { repo } = await openTestDb()
   const p = await repo.saveProduct({ name: 'x', pieces_per_carton: 10, unit_buy_price: 5 })
-  const a = await repo.addShop({ name: 'A', area: 'North' })
+  const north = await repo.addArea({ areaName: 'North' })
+  const a = await repo.addShop({ name: 'A', areaId: north.id })
   const b = await repo.addShop({ name: 'B' })
   const item = [{ productId: p, qtyPieces: 10, unitSellPrice: null }]
   await repo.createSale({ shopId: a, saleDate: '2026-11-01', billAmount: 500, paidAmount: 0, items: item })   // older due 500
@@ -392,7 +393,7 @@ test('dayDues lists only the sales of that day that created a due, with what hap
   assert.deepEqual(rows[0].last_payment, { date: '2026-11-04', amount: 600 })
   assert.equal(rows[1].last_payment, null)
   assert.equal(rows[0].items[0].name, 'x')
-  assert.equal(rows[0].shop.area, 'North')
+  assert.equal(rows[0].shop.area_name, 'North') // from the area mapper
   assert.deepEqual(repo.dayDues('2026-11-02'), [])
 })
 

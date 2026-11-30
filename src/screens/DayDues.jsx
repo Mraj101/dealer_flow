@@ -64,8 +64,8 @@ export default function DayDues({ date, nav }) {
                     <div className="min-w-0">
                       <div className="font-medium">{r.shop.name}</div>
                       <div className="text-xs text-gray-500">
-                        {r.shop.area}
-                        {r.shop.area && r.shop.phone && ' · '}
+                        {r.shop.area_name}
+                        {r.shop.area_name && r.shop.phone && ' · '}
                         {r.shop.phone && <a href={`tel:${r.shop.phone}`} className="text-blue-600">{r.shop.phone}</a>}
                       </div>
                     </div>

@@ -9,7 +9,9 @@ const tail = [
   ['status', 'bool'], ['created_at', 'ts'], ['updated_at', 'ts'], ['deleted_at', 'ts'],
 ]
 
-export const TABLES = {
+// The tables exactly as SCHEMA_V1 creates them. FROZEN: phones already have these, so never
+// change this object. To change a table, give TABLES a new spec and add a migration step.
+const V1_TABLES = {
   products: [
     ...common, ['name', 'text'], ['pieces_per_carton', 'int'],
     ['unit_buy_price', 'money'], ['unit_mrp', 'money'], ...tail,
@@ -39,13 +41,37 @@ export const TABLES = {
   ],
 }
 
+// areas (supabase 10), as SCHEMA_V2 creates it. FROZEN like V1_TABLES.
+const V2_AREAS = [...common, ['area_code', 'text'], ['area_name', 'text'], ...tail]
+
+// shop_areas (supabase 11), as SCHEMA_V3 creates it. FROZEN like V1_TABLES.
+const V3_SHOP_AREAS = [...common, ['shop_id', 'text'], ['area_id', 'text'], ...tail]
+
+// sales after SCHEMA_V4 (supabase 12): + shop_area_id, the area link active when the sale was made.
+const V4_SALES = [...V1_TABLES.sales, ['shop_area_id', 'text']]
+
+// The current tables, in push order: a shop_areas row goes after its area and its shop,
+// and a sale after the shop_areas row it points to.
+export const TABLES = {
+  products: V1_TABLES.products,
+  areas: V2_AREAS,
+  shops: V1_TABLES.shops,
+  shop_areas: V3_SHOP_AREAS,
+  company_payments: V1_TABLES.company_payments,
+  receipts: V1_TABLES.receipts,
+  sales: V4_SALES,
+  payments: V1_TABLES.payments,
+  receipt_items: V1_TABLES.receipt_items,
+  sale_items: V1_TABLES.sale_items,
+}
+
 export const TABLE_ORDER = Object.keys(TABLES)
 
 const SQL_TYPE = { text: 'text', ts: 'text', int: 'integer', money: 'integer', bool: 'integer' }
 
-const tableSql = (name) => `
+const tableSql = (name, columns) => `
 create table ${name} (
-  ${TABLES[name].map(([c, k]) => `${c} ${SQL_TYPE[k]}${c === 'id' ? ' primary key' : ''}`).join(',\n  ')},
+  ${columns.map(([c, k]) => `${c} ${SQL_TYPE[k]}${c === 'id' ? ' primary key' : ''}`).join(',\n  ')},
   _dirty integer not null default 0,  -- changed on the phone, not yet sent
   _ver   integer not null default 0,  -- bumped on every local change
   _error text                         -- why the server rejected it, if it did
@@ -54,7 +80,7 @@ create index ${name}_dirty_idx on ${name} (_dirty) where _dirty = 1;`
 
 // Same logic as the Postgres views / functions (supabase 08), in SQLite.
 export const SCHEMA_V1 = `
-${TABLE_ORDER.map(tableSql).join('\n')}
+${Object.entries(V1_TABLES).map(([name, cols]) => tableSql(name, cols)).join('\n')}
 
 create index sales_shop_idx on sales (shop_id);
 create index sales_date_idx on sales (sale_date);
@@ -134,5 +160,26 @@ select
   - coalesce((select sum(memo_amount) from receipts where deleted_at is null), 0) as balance;
 `
 
-// Bump when the schema changes; db.js runs the steps after the stored version.
-export const MIGRATIONS = [SCHEMA_V1]
+// Area master (supabase 10). Codes are never reused, names are unique among areas not deleted.
+export const SCHEMA_V2 = `
+${tableSql('areas', V2_AREAS)}
+create unique index areas_code_uq on areas (area_code);
+create unique index areas_name_uq on areas (lower(area_name)) where deleted_at is null;
+`
+
+// Shop <-> area map (supabase 11). One active link per shop; old links stay, soft-deleted.
+export const SCHEMA_V3 = `
+${tableSql('shop_areas', V3_SHOP_AREAS)}
+create unique index shop_areas_one_per_shop on shop_areas (shop_id) where deleted_at is null;
+create index shop_areas_area_idx on shop_areas (area_id);
+`
+
+// Each sale remembers its area link (supabase 12). Old sales get it from the server's backfill.
+export const SCHEMA_V4 = `
+alter table sales add column shop_area_id text;
+create index sales_shop_area_idx on sales (shop_area_id);
+`
+
+// Add a step when the schema changes; db.js runs the steps after the stored version.
+// Never edit a step that has shipped: phones that ran it won't run it again.
+export const MIGRATIONS = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4]

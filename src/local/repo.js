@@ -119,7 +119,48 @@ export function createRepo(driver) {
     return { lines, bill, paid }
   }
 
+  // ---------- areas ----------
+  // One standard Unicode form (ড় / য় can be typed two ways) and single spaces, so the same
+  // name always matches. The server checks the same (supabase 10).
+  const cleanAreaName = (name) => (name || '').normalize('NFC').replace(/\s+/g, ' ').trim()
+
+  const areaNameTaken = (name, exceptId = '') =>
+    driver.get(
+      `select 1 as x from areas where deleted_at is null and lower(area_name) = lower(?) and id <> ?`,
+      [name, exceptId]
+    )
+
+  // Next code after the highest one ever given, deleted areas included, so a code is never reused.
+  const nextAreaCode = () => {
+    const { n } = driver.get(
+      `select coalesce(max(cast(substr(area_code, 2) as integer)), 0) as n from areas
+       where area_code glob 'A[0-9]*'`)
+    return 'A' + String(n + 1).padStart(3, '0')
+  }
+
+  const checkAreaName = (name, exceptId) => {
+    if (!name) throw fail('Enter an area name')
+    if (name.length > 100) throw fail('Area name is too long (100 letters at most)')
+    if (areaNameTaken(name, exceptId)) throw fail('This area already exists', '23505')
+  }
+
+  // joins a shop (aliased sh) to its current master area: a.id, a.area_code, a.area_name (null if none)
+  const SHOP_AREA_JOIN = `left join shop_areas sa on sa.shop_id = sh.id and sa.deleted_at is null
+         left join areas a on a.id = sa.area_id`
+  const AREA_COLS = 'a.id as area_id, a.area_code, a.area_name'
+
+  // the shop's active area link (shop_areas.id), or null if it has no area
+  const currentShopAreaId = (shopId) =>
+    driver.get('select id from shop_areas where shop_id = ? and deleted_at is null', [shopId])?.id ?? null
+
   // ---------- shops ----------
+  const shopInArea = (name, areaId) =>
+    driver.get(
+      `select 1 as x from shop_areas sa join shops sh on sh.id = sa.shop_id
+       where sa.area_id = ? and sa.deleted_at is null and sh.deleted_at is null and lower(sh.name) = lower(?)`,
+      [areaId, name]
+    )
+
   const shopExists = (name, area) =>
     driver.get(
       `select 1 as x from shops where deleted_at is null
@@ -131,20 +172,119 @@ export function createRepo(driver) {
     uuid,
     driver,
 
-    // includeDeleted: for showing the name of a shop that was removed after it made sales
-    listShops({ sort = 'name', includeDeleted = false } = {}) {
-      const order = sort === 'area' ? 'area is null, lower(area), lower(name)' : 'lower(name)'
+    // ---------- areas ----------
+    // activeOnly: leave out areas turned inactive; includeDeleted: also soft-deleted ones
+    listAreas({ activeOnly = false, includeDeleted = false } = {}) {
+      const where = [includeDeleted ? null : 'deleted_at is null', activeOnly ? 'status = 1' : null].filter(Boolean)
       return driver.all(
-        `select id, name, area, phone from shops ${includeDeleted ? '' : 'where deleted_at is null'} order by ${order}`)
+        `select ar.id, ar.area_code, ar.area_name, ar.status, ar.deleted_at,
+                (select count(*) from shop_areas sa join shops sh on sh.id = sa.shop_id
+                 where sa.area_id = ar.id and sa.deleted_at is null and sh.deleted_at is null) as shop_count
+         from areas ar
+         ${where.length ? `where ${where.map((w) => `ar.${w}`).join(' and ')}` : ''} order by ar.area_name`
+      ).map((a) => ({ ...a, status: a.status === 1 }))
     },
 
-    async addShop({ name, area, phone }) {
+    // returns { id, area_code }
+    async addArea({ areaName }) {
+      const name = cleanAreaName(areaName)
+      checkAreaName(name)
+      const result = driver.transaction(() => {
+        const area_code = nextAreaCode()
+        return { id: insertRow('areas', { area_code, area_name: name }), area_code }
+      })
+      return done(result)
+    },
+
+    // patch: { areaName?, status? (true = active) }. The code never changes.
+    async updateArea(id, { areaName, status } = {}) {
+      if (!driver.get('select 1 as x from areas where id = ? and deleted_at is null', [id])) throw fail('Area not found')
+      const patch = {}
+      if (areaName !== undefined) {
+        const name = cleanAreaName(areaName)
+        checkAreaName(name, id)
+        patch.area_name = name
+      }
+      if (status !== undefined) patch.status = status ? 1 : 0
+      if (Object.keys(patch).length === 0) return done()
+      driver.transaction(() => updateRow('areas', id, patch))
+      return done()
+    },
+
+    // soft delete: the row stays (with deleted_at) and its code is never given again
+    async deleteArea(id) {
+      if (!driver.get('select 1 as x from areas where id = ? and deleted_at is null', [id])) throw fail('Area not found')
+      if (driver.get('select 1 as x from shop_areas where area_id = ? and deleted_at is null', [id])) {
+        throw fail('Move this area\'s shops to another area first')
+      }
+      driver.transaction(() => updateRow('areas', id, { deleted_at: nowIso() }))
+      return done()
+    },
+
+    // ---------- shop <-> area ----------
+    // Put a shop in an area (areaId null = take it out of its area). The old link is
+    // soft-deleted, not changed, so the history of where the shop was stays.
+    async setShopArea(shopId, areaId) {
+      if (!driver.get('select 1 as x from shops where id = ? and deleted_at is null', [shopId])) throw fail('Shop not found')
+      if (areaId && !driver.get('select 1 as x from areas where id = ? and deleted_at is null', [areaId])) {
+        throw fail('Area not found')
+      }
+      const current = driver.get(
+        'select id, area_id from shop_areas where shop_id = ? and deleted_at is null', [shopId])
+      if ((current?.area_id ?? null) === (areaId || null)) return done()
+      driver.transaction(() => {
+        if (current) updateRow('shop_areas', current.id, { deleted_at: nowIso() })
+        if (areaId) insertRow('shop_areas', { shop_id: shopId, area_id: areaId })
+      })
+      return done()
+    },
+
+    // the shop's current area, or null
+    getShopArea(shopId) {
+      return driver.get(
+        `select a.id as area_id, a.area_code, a.area_name
+         from shop_areas sa join areas a on a.id = sa.area_id
+         where sa.shop_id = ? and sa.deleted_at is null`, [shopId]) ?? null
+    },
+
+    // the shops currently in an area
+    listShopsByArea(areaId) {
+      return driver.all(
+        `select sh.id, sh.name, sh.phone
+         from shop_areas sa join shops sh on sh.id = sa.shop_id
+         where sa.area_id = ? and sa.deleted_at is null and sh.deleted_at is null
+         order by lower(sh.name)`, [areaId])
+    },
+
+    // includeDeleted: for showing the name of a shop that was removed after it made sales
+    // Each shop also carries its current master area (area_id, area_code, area_name; null if none).
+    listShops({ sort = 'name', includeDeleted = false } = {}) {
+      const order = sort === 'area'
+        ? 'a.area_name is null, a.area_name, lower(sh.name)'
+        : 'lower(sh.name)'
+      return driver.all(
+        `select sh.id, sh.name, sh.phone, ${AREA_COLS}
+         from shops sh ${SHOP_AREA_JOIN}
+         ${includeDeleted ? '' : 'where sh.deleted_at is null'} order by ${order}`)
+    },
+
+    // areaId: the master area (the shop is linked to it, and its name also goes into shops.area).
+    // area: free text, only for shops made without a master area (older code paths, tests).
+    async addShop({ name, area, phone, areaId }) {
       const n = (name || '').trim()
       if (!n) throw fail('Enter a shop name')
-      const a = (area || '').trim() || null
-      if (shopExists(n, a)) throw fail('This shop already exists in this area', '23505')
-      const id = driver.transaction(() =>
-        insertRow('shops', { name: n, area: a, phone: (phone || '').trim() || null }))
+      let a = (area || '').trim() || null
+      if (areaId) {
+        const row = driver.get('select area_name from areas where id = ? and deleted_at is null', [areaId])
+        if (!row) throw fail('Area not found')
+        a = row.area_name
+      }
+      if (areaId ? shopInArea(n, areaId) : shopExists(n, a)) throw fail('This shop already exists in this area', '23505')
+      const id = driver.transaction(() => {
+        const shopId = insertRow('shops', { name: n, area: a, phone: (phone || '').trim() || null })
+        if (areaId) insertRow('shop_areas', { shop_id: shopId, area_id: areaId })
+        return shopId
+      })
       return done(id)
     },
 
@@ -187,6 +327,7 @@ export function createRepo(driver) {
       const saleId = driver.transaction(() => {
         const id = insertRow('sales', {
           shop_id: input.shopId, sale_date: input.saleDate || todayDhaka(), bill_amount: bill, paid_amount: paid,
+          shop_area_id: currentShopAreaId(input.shopId), // the area the shop is in today
         })
         for (const l of lines) {
           insertRow('sale_items', {
@@ -239,12 +380,15 @@ export function createRepo(driver) {
       const existing = driver.all(
         `select id, product_id, qty_pieces, unit_sell_price, unit_buy_price from sale_items
          where sale_id = ? and deleted_at is null`, [id])
-      if (!driver.get('select 1 as x from sales where id = ? and deleted_at is null', [id])) throw fail('Sale not found')
+      const sale = driver.get('select shop_id from sales where id = ? and deleted_at is null', [id])
+      if (!sale) throw fail('Sale not found')
       const keep = Object.fromEntries(existing.map((r) => [r.id, r]))
       const { lines, bill, paid } = checkSale(input, keep)
       driver.transaction(() => {
         updateRow('sales', id, {
           shop_id: input.shopId, sale_date: input.saleDate || todayDhaka(), bill_amount: bill, paid_amount: paid,
+          // a sale keeps the area it was made in; only a change of shop takes the new shop's area
+          ...(input.shopId !== sale.shop_id ? { shop_area_id: currentShopAreaId(input.shopId) } : {}),
         })
         const kept = new Set(lines.filter((l) => l.itemId).map((l) => l.itemId))
         for (const r of existing) if (!kept.has(r.id)) updateRow('sale_items', r.id, { deleted_at: nowIso() })
@@ -293,8 +437,11 @@ export function createRepo(driver) {
     // Payments belong to the shop, not to one sale, so they are applied to its oldest dues first.
     salesSummaryByDate(date) {
       const rows = driver.all(
-        `select ss.id, ss.shop_id, ss.paid_amount, ss.cost, ss.total, ss.due, ss.profit
+        `select ss.id, ss.shop_id, ss.paid_amount, ss.cost, ss.total, ss.due, ss.profit,
+                a.id as area_id, a.area_code, a.area_name
          from sales_summary ss join sales s on s.id = ss.id
+         left join shop_areas sa on sa.id = s.shop_area_id
+         left join areas a on a.id = sa.area_id
          where ss.sale_date = ? order by s.created_at, s.rowid`,
         [date]
       )
@@ -376,7 +523,8 @@ export function createRepo(driver) {
         sh.sales++; sh.billed += r.total ?? 0; sh.profit += r.profit
         sh.still_due += settled[r.id]?.stillDue ?? Math.max(r.due, 0)
       }
-      const names = Object.fromEntries(driver.all('select id, name, area from shops').map((x) => [x.id, x]))
+      const names = Object.fromEntries(driver.all(
+        `select sh.id, sh.name, a.area_name from shops sh ${SHOP_AREA_JOIN}`).map((x) => [x.id, x]))
 
       const products = driver.all(
         `select i.product_id, p.name, p.pieces_per_carton, sum(i.qty_pieces) as qty_pieces,
@@ -401,7 +549,7 @@ export function createRepo(driver) {
         totals: num({ ...t, cash_in: t.collected + t.dues_in + t.driver_in, shops: Object.keys(shops).length }),
         days: Object.values(days).sort((a, b) => a.date.localeCompare(b.date)).map(num),
         shops: Object.values(shops).sort((a, b) => b.billed - a.billed)
-          .map((x) => num({ ...x, name: names[x.shop_id]?.name ?? 'Unknown shop', area: names[x.shop_id]?.area ?? null })),
+          .map((x) => num({ ...x, name: names[x.shop_id]?.name ?? 'Unknown shop', area_name: names[x.shop_id]?.area_name ?? null })),
         products: products.map((x) => num({ ...x, name: x.name ?? '(unknown product)' })),
         stock: { goods_received: toNumber(goods), paid_to_company: toNumber(toCompany) },
       }
@@ -415,8 +563,8 @@ export function createRepo(driver) {
       const items = api.saleItemsByDate(date)
       const shopIds = [...new Set(sales.map((r) => r.shop_id))]
       const shops = Object.fromEntries(shopIds.map((id) => [id, driver.get(
-        `select sh.id, sh.name, sh.area, sh.phone, coalesce(b.balance, 0) as balance
-         from shops sh left join shop_balances b on b.shop_id = sh.id where sh.id = ?`, [id])]))
+        `select sh.id, sh.name, sh.phone, ${AREA_COLS}, coalesce(b.balance, 0) as balance
+         from shops sh left join shop_balances b on b.shop_id = sh.id ${SHOP_AREA_JOIN} where sh.id = ?`, [id])]))
       const lastPay = Object.fromEntries(shopIds.map((id) => [id, driver.get(
         `select pay_date, amount from payments where shop_id = ? and deleted_at is null and status = 1
          order by pay_date desc, created_at desc limit 1`, [id])]))
@@ -438,8 +586,8 @@ export function createRepo(driver) {
     // The last event's balance is what the shop owes now (negative = credit).
     shopHistory(shopId) {
       const shop = driver.get(
-        `select sh.id, sh.name, sh.area, sh.phone, sh.deleted_at, coalesce(b.balance, 0) as balance
-         from shops sh left join shop_balances b on b.shop_id = sh.id where sh.id = ?`, [shopId])
+        `select sh.id, sh.name, sh.phone, sh.deleted_at, ${AREA_COLS}, coalesce(b.balance, 0) as balance
+         from shops sh left join shop_balances b on b.shop_id = sh.id ${SHOP_AREA_JOIN} where sh.id = ?`, [shopId])
       if (!shop) return null
 
       const sales = driver.all(
@@ -520,7 +668,10 @@ export function createRepo(driver) {
       })
 
       return {
-        shop: { id: shop.id, name: shop.name, area: shop.area, phone: shop.phone, deleted: Boolean(shop.deleted_at) },
+        shop: {
+          id: shop.id, name: shop.name, phone: shop.phone, deleted: Boolean(shop.deleted_at),
+          area_id: shop.area_id, area_code: shop.area_code, area_name: shop.area_name,
+        },
         balance: toNumber(shop.balance),
         events: out,
       }
@@ -541,8 +692,8 @@ export function createRepo(driver) {
     // oldest_due_date: when the oldest of them was sold (how long the shop has owed you)
     duesList() {
       const rows = driver.all(
-        `select sh.id, sh.name, sh.area, sh.phone, b.balance
-         from shops sh join shop_balances b on b.shop_id = sh.id
+        `select sh.id, sh.name, sh.phone, ${AREA_COLS}, b.balance
+         from shops sh join shop_balances b on b.shop_id = sh.id ${SHOP_AREA_JOIN}
          where sh.deleted_at is null and b.balance > 0 order by b.balance desc, lower(sh.name)`
       )
       return money(rows, ['balance']).map((r) => {
@@ -556,8 +707,8 @@ export function createRepo(driver) {
     // shops that paid more than they owe (e.g. a sale they paid for was deleted)
     creditList() {
       const rows = driver.all(
-        `select sh.id, sh.name, sh.area, sh.phone, -b.balance as credit
-         from shops sh join shop_balances b on b.shop_id = sh.id
+        `select sh.id, sh.name, sh.phone, ${AREA_COLS}, -b.balance as credit
+         from shops sh join shop_balances b on b.shop_id = sh.id ${SHOP_AREA_JOIN}
          where sh.deleted_at is null and b.balance < 0 order by b.balance, lower(sh.name)`
       )
       return money(rows, ['credit'])

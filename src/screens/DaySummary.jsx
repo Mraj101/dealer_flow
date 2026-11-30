@@ -2,7 +2,11 @@ import { useEffect, useState } from 'react'
 import { repo } from '../local'
 import { fmtQty } from '../lib/qty'
 import { ConfirmDialog, Summary } from '../components/ui'
+import SearchSelect from '../components/SearchSelect'
 import { haptic } from '../lib/haptics'
+
+// the area-picker entry for sales whose shop had no master area
+const NO_AREA = '__none__'
 
 const todayDhaka = () =>
   new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Dhaka' })
@@ -69,6 +73,8 @@ export default function DaySummary({ onEditSale = () => {}, initialDate = null, 
   const [openId, setOpenId] = useState(null) // the sale whose items are shown
   const [view, setView] = useState('shops') // shops | products
   const [shopQuery, setShopQuery] = useState('') // filters the shop cards by name or area
+  const [areaPick, setAreaPick] = useState('') // '' = all areas, else an area id (or NO_AREA)
+  const [byArea, setByArea] = useState(false) // group the shop cards under area headings
   const [deleting, setDeleting] = useState(null) // { sale, impact } while the delete question is open
   const [problem, setProblem] = useState(null)
 
@@ -88,6 +94,7 @@ export default function DaySummary({ onEditSale = () => {}, initialDate = null, 
   useEffect(() => {
     loadDay()
     setOpenId(null)
+    setAreaPick('')
   }, [date])
 
   const askDelete = (r) => { setProblem(null); setDeleting({ sale: r, impact: repo.deleteSaleImpact(r.id) }) }
@@ -127,11 +134,27 @@ export default function DaySummary({ onEditSale = () => {}, initialDate = null, 
   ).sort((a, b) => b.cost - a.cost)
 
   const shopName = (r) => shopById[r.shop_id]?.name ?? 'Unknown shop'
-  const shopArea = (r) => shopById[r.shop_id]?.area
+  // the area the SALE was made in (its shop_areas link), even if the shop moved since
+  const shopArea = (r) => r.area_name
+  const areaKey = (r) => r.area_id ?? NO_AREA
+  const areaLabel = (r) => r.area_name ?? 'No area'
   const sq = shopQuery.trim().toLowerCase()
-  const shownRows = sq
-    ? rows.filter((r) => `${shopName(r)} ${shopArea(r) ?? ''}`.toLowerCase().includes(sq))
-    : rows
+  const shownRows = rows
+    .filter((r) => !sq || `${shopName(r)} ${shopArea(r) ?? ''}`.toLowerCase().includes(sq))
+    .filter((r) => !areaPick || areaKey(r) === areaPick)
+  if (byArea) shownRows.sort((a, b) => areaLabel(a).localeCompare(areaLabel(b), 'bn'))
+
+  // this day's areas, with how many sales and how much was sold in each
+  const areaTotals = Object.values(rows.reduce((acc, r) => {
+    const t = (acc[areaKey(r)] ??= { value: areaKey(r), label: areaLabel(r), sales: 0, sold: 0 })
+    t.sales++
+    t.sold += Number(r.total ?? r.paid_amount ?? 0)
+    return acc
+  }, {})).sort((a, b) => a.label.localeCompare(b.label, 'bn'))
+  const areaPickOptions = [
+    { value: '', label: 'All areas' },
+    ...areaTotals.map((t) => ({ value: t.value, label: t.label, hint: `${t.sales} sale${t.sales === 1 ? '' : 's'} · ${fmt(t.sold)}` })),
+  ]
 
   return (
     <div className="space-y-4">
@@ -224,6 +247,19 @@ export default function DaySummary({ onEditSale = () => {}, initialDate = null, 
             ))}
           </div>
 
+          {view === 'shops' && areaTotals.length > 1 && (
+            <div className="flex items-center gap-2">
+              <div className="flex-1">
+                <SearchSelect options={areaPickOptions} value={areaPick} onChange={setAreaPick} placeholder="Area: all areas" />
+              </div>
+              <button type="button" onClick={() => setByArea(!byArea)} aria-pressed={byArea}
+                className={`shrink-0 whitespace-nowrap rounded-full border px-3 py-2 text-sm ${
+                  byArea ? 'border-blue-600 bg-blue-50 font-medium text-blue-700' : 'bg-white text-gray-600'}`}>
+                By area
+              </button>
+            </div>
+          )}
+
           {view === 'shops' && rows.length > 1 && (
             <div className="relative">
               <input type="text" enterKeyHint="search" value={shopQuery} onChange={(e) => setShopQuery(e.target.value)}
@@ -236,18 +272,27 @@ export default function DaySummary({ onEditSale = () => {}, initialDate = null, 
             </div>
           )}
 
-          {view === 'shops' && sq && shownRows.length === 0 && (
+          {view === 'shops' && (sq || areaPick) && shownRows.length === 0 && (
             <p className="py-4 text-center text-gray-500">No shop matches “{shopQuery.trim()}”</p>
           )}
 
           {view === 'shops' && (
             <ul className="space-y-2">
-              {shownRows.map((r) => {
+              {shownRows.map((r, i) => {
                 const items = itemsBySale[r.id] || []
                 const open = openId === r.id
                 const st = statusOf(r)
+                const heading = byArea && (i === 0 || areaKey(shownRows[i - 1]) !== areaKey(r))
+                const g = heading && areaTotals.find((t) => t.value === areaKey(r))
                 return (
-                  <li key={r.id} className="overflow-hidden rounded-xl border bg-white">
+                  <li key={r.id} className="space-y-2">
+                    {heading && (
+                      <div className="flex items-baseline justify-between gap-2 px-1 pt-2">
+                        <span className="font-semibold">{g.label}</span>
+                        <span className="text-sm text-gray-600">{g.sales} sale{g.sales === 1 ? '' : 's'} · {fmt(g.sold)}</span>
+                      </div>
+                    )}
+                  <div className="overflow-hidden rounded-xl border bg-white">
                     <button onClick={() => setOpenId(open ? null : r.id)} aria-expanded={open}
                       aria-controls={`sale-${r.id}`}
                       className="flex w-full items-start gap-3 p-3 text-left transition-colors active:bg-gray-50">
@@ -344,6 +389,7 @@ export default function DaySummary({ onEditSale = () => {}, initialDate = null, 
                       </div>
                       </div>
                     </div>
+                  </div>
                   </li>
                 )
               })}

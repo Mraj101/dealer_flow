@@ -56,3 +56,6 @@ supabase/.branches
 
 # Claude Code: personal settings stay local
 .claude/settings.local.json
+
+# local helper scripts and their output
+script/

@@ -14,6 +14,7 @@ const GROUPS = [
     title: 'Lists',
     items: [
       { page: 'shops', label: 'Shops', note: 'Add and see your shops', icon: 'shops' },
+      { page: 'areas', label: 'Areas', note: 'Area list, codes and their shops', icon: 'map' },
       { page: 'products', label: 'Products', note: 'Prices and pieces per carton', icon: 'products' },
     ],
   },
