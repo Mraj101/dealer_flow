@@ -57,5 +57,10 @@ supabase/.branches
 # Claude Code: personal settings stay local
 .claude/settings.local.json
 
-# local helper scripts and their output
-script/
+# helper scripts and the area rules are kept in git; database dumps (real customer data),
+# generated output and connection strings are not
+
+script/output/
+script/areas/output/
+script/areas/.env
+*.dump
