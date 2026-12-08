@@ -63,4 +63,4 @@ supabase/.branches
 script/output/
 script/areas/output/
 script/areas/.env
-*.dump
+
